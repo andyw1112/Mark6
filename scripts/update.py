@@ -45,8 +45,11 @@ QUERY = """query marksixResult($lastNDraw: Int, $drawType: LotteryDrawType) {
 def from_hkjc(n=10):
     body = json.dumps({"operationName": "marksixResult", "query": QUERY,
                        "variables": {"lastNDraw": n, "drawType": "All"}}).encode()
-    raw = fetch("https://info.cld.hkjc.com/graphql/base/", data=body, headers=HKJC_HDR)
-    return parse_hkjc(json.loads(raw))
+    raw = fetch("https://info.cld.hkjc.com/graphql/base/", data=body, headers=HKJC_HDR, tries=1)
+    payload = json.loads(raw)
+    if payload.get("errors"):      # 2026-12：馬會 API 只接受白名單 query（WHITELIST_ERROR）
+        raise RuntimeError("HKJC: %s" % payload["errors"][0].get("message"))
+    return parse_hkjc(payload)
 
 
 def parse_hkjc(payload):
@@ -67,7 +70,7 @@ def parse_hkjc(payload):
 
 
 def from_fallback():
-    html = fetch("https://lottery.hk/en/mark-six/results/", headers={**UA, "Referer": "https://lottery.hk/"}).decode("utf-8", "ignore")
+    html = fetch("https://lottery.hk/en/mark-six/results/", headers={**UA, "Referer": "https://lottery.hk/"}, tries=1).decode("utf-8", "ignore")
     return parse_lotteryhk(html)
 
 
@@ -151,7 +154,9 @@ def fetch_next_hkjc(last_key):
     """Best-effort: look for a draw newer than the last known result."""
     body = json.dumps({"operationName": "nextDraw", "query": NEXT_Q.replace("drawType: All", "drawType: All"),
                        "variables": {"n": 5}}).encode()
-    payload = json.loads(fetch("https://info.cld.hkjc.com/graphql/base/", data=body, headers=HKJC_HDR, tries=2))
+    payload = json.loads(fetch("https://info.cld.hkjc.com/graphql/base/", data=body, headers=HKJC_HDR, tries=1))
+    if payload.get("errors"):
+        raise RuntimeError("HKJC: %s" % payload["errors"][0].get("message"))
     best = None
     for d in payload["data"]["lotteryDraws"]:
         key = (int(d["year"]) % 100, int(d["no"]))
@@ -216,7 +221,8 @@ def read_prev(text):
 
 def main():
     new = []
-    for name, fn in (("HKJC", from_hkjc), ("lottery.hk", from_fallback), ("renavon", from_renavon)):
+    # 2026-12-04：GitHub runner 上 HKJC 回 WHITELIST_ERROR、lottery.hk timeout；renavon（HKJC 結果 CSV，約翌日更新）用得
+    for name, fn in (("renavon", from_renavon), ("HKJC", from_hkjc), ("lottery.hk", from_fallback)):
         try:
             new = fn()
             if new:

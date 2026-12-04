@@ -5,8 +5,9 @@ on:
     - cron: "0 14 * * 0,2,4,6"
     - cron: "30 14 * * 0,2,4,6"
     - cron: "0 16 * * 0,2,4,6"
-    # 每日朝早 10:15 HKT 補漏（GitHub 排程有時會跳過）
+    # 每日補漏（renavon 約翌日先有新結果；GitHub 排程有時會跳過）：10:15、20:15 HKT
     - cron: "15 2 * * *"
+    - cron: "15 12 * * *"
   workflow_dispatch:
 permissions:
   contents: write
