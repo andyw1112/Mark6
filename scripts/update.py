@@ -4,13 +4,35 @@
 Line format: 期數, 日期, 六個號碼, 特別號碼 | 備註(可選)
 Existing lines (and their notes) are never overwritten; only new issues are added.
 """
-import json, re, sys, urllib.request
+import csv, gzip, io, json, os, re, sys, time, urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent.parent / "draws.txt"
 KEEP = None   # None = 保留全部歷史（2017 起）；想限制就改做數字
-UA = {"User-Agent": "Mozilla/5.0 (compatible; mark6-updater/1.0)"}
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+      "Accept": "text/html,application/json,text/csv,*/*;q=0.8",
+      "Accept-Language": "zh-HK,zh;q=0.9,en;q=0.8"}
+HKJC_HDR = {**UA, "Content-Type": "application/json", "Origin": "https://bet.hkjc.com",
+            "Referer": "https://bet.hkjc.com/ch/marksix/results"}
+
+
+def fetch(url, data=None, headers=None, timeout=20, tries=3):
+    """GET/POST with retries (GitHub runners sometimes hit timeouts / rate limits)."""
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers or UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return raw
+        except Exception as e:      # noqa: BLE001
+            last = e
+            print("  try %d/%d %s failed: %r" % (i + 1, tries, url.split("/")[2], e), file=sys.stderr)
+            time.sleep(3 * (i + 1))
+    raise last
 
 QUERY = """query marksixResult($lastNDraw: Int, $drawType: LotteryDrawType) {
   lotteryDraws(lastNDraw: $lastNDraw, drawType: $drawType) {
@@ -23,10 +45,8 @@ QUERY = """query marksixResult($lastNDraw: Int, $drawType: LotteryDrawType) {
 def from_hkjc(n=10):
     body = json.dumps({"operationName": "marksixResult", "query": QUERY,
                        "variables": {"lastNDraw": n, "drawType": "All"}}).encode()
-    req = urllib.request.Request("https://info.cld.hkjc.com/graphql/base/", data=body,
-                                 headers={**UA, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return parse_hkjc(json.load(r))
+    raw = fetch("https://info.cld.hkjc.com/graphql/base/", data=body, headers=HKJC_HDR)
+    return parse_hkjc(json.loads(raw))
 
 
 def parse_hkjc(payload):
@@ -47,9 +67,11 @@ def parse_hkjc(payload):
 
 
 def from_fallback():
-    req = urllib.request.Request("https://lottery.hk/en/mark-six/results/", headers=UA)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        html = r.read().decode("utf-8", "ignore")
+    html = fetch("https://lottery.hk/en/mark-six/results/", headers={**UA, "Referer": "https://lottery.hk/"}).decode("utf-8", "ignore")
+    return parse_lotteryhk(html)
+
+
+def parse_lotteryhk(html):
     text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
     out = []
     for m in re.finditer(r"(\d{2}/\d{3}) (\d{2})/(\d{2})/(\d{4}) ((?:\d{1,2} ){6}\d{1,2})(?!\d)", text):
@@ -57,6 +79,31 @@ def from_fallback():
         out.append({"issue": m.group(1), "date": "%s-%s-%s" % (m.group(4), m.group(3), m.group(2)),
                     "main": sorted(nums[:6]), "sp": nums[6], "note": ""})
     return out
+
+
+RENAVON = "https://renavon.com/data/hkjc/hkjc_marksix_results/download/csv"
+
+
+def from_renavon():
+    return parse_renavon(fetch(RENAVON, timeout=40).decode("utf-8-sig", "ignore"))
+
+
+def parse_renavon(text, recent=40):
+    """HKJC results mirror (CSV): draw_year, draw_number_in_year, draw_date, ball_1..6, extra_ball, snowball_name_ch."""
+    out = []
+    for row in csv.DictReader(io.StringIO(text)):
+        try:
+            if str(row.get("has_results", "1")).strip() not in ("1", "True", "true"):
+                continue
+            main = sorted(int(row["ball_%d" % i]) for i in range(1, 7))
+            sp = int(row["extra_ball"])
+            issue = "%02d/%03d" % (int(row["draw_year"]) % 100, int(row["draw_number_in_year"]))
+            out.append({"issue": issue, "date": row["draw_date"][:10], "main": main, "sp": sp,
+                        "note": (row.get("snowball_name_ch") or "").strip()})
+        except (KeyError, ValueError, TypeError):
+            continue
+    out.sort(key=lambda d: d["date"], reverse=True)
+    return out[:recent]
 
 
 def line_of(d):
@@ -104,10 +151,7 @@ def fetch_next_hkjc(last_key):
     """Best-effort: look for a draw newer than the last known result."""
     body = json.dumps({"operationName": "nextDraw", "query": NEXT_Q.replace("drawType: All", "drawType: All"),
                        "variables": {"n": 5}}).encode()
-    req = urllib.request.Request("https://info.cld.hkjc.com/graphql/base/", data=body,
-                                 headers={**UA, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        payload = json.load(r)
+    payload = json.loads(fetch("https://info.cld.hkjc.com/graphql/base/", data=body, headers=HKJC_HDR, tries=2))
     best = None
     for d in payload["data"]["lotteryDraws"]:
         key = (int(d["year"]) % 100, int(d["no"]))
@@ -172,7 +216,7 @@ def read_prev(text):
 
 def main():
     new = []
-    for name, fn in (("HKJC", from_hkjc), ("lottery.hk", from_fallback)):
+    for name, fn in (("HKJC", from_hkjc), ("lottery.hk", from_fallback), ("renavon", from_renavon)):
         try:
             new = fn()
             if new:
@@ -181,8 +225,11 @@ def main():
         except Exception as e:
             print("source %s failed: %r" % (name, e), file=sys.stderr)
     if not new:
-        print("ERROR: no results from any source", file=sys.stderr)
-        sys.exit(1)
+        # 唔好令成個 job 變紅：出 warning，下一次排程再試（STRICT=1 先會報錯）
+        print("::warning::no results from any source (HKJC / lottery.hk / renavon) — will retry next schedule")
+        if os.environ.get("STRICT") == "1":
+            sys.exit(1)
+        return
     text = DATA.read_text(encoding="utf-8") if DATA.exists() else ""
     lines, added = merge(text.splitlines(), new)
     nxt = build_next(lines, read_prev(text))
