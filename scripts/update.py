@@ -189,9 +189,15 @@ def computed_next(lines):
 def build_next(lines, prev):
     nxt = computed_next(lines)
     # 人手改過嘅下期資料（"manual": true）：同一期就照留，唔好用推算日期覆蓋（例如金多寶改期、停攪）
-    if prev and prev.get("manual") and prev.get("issue") == nxt["issue"]:
-        print("keeping manual next-draw info:", prev)
-        return prev
+    # 亦包括期數唔同嘅情況（例如跨年 27/001、停攪改期）：只要嗰期仲未攪（draws 入面未有）而且日期喺最新一期之後，就照留
+    if prev and prev.get("manual"):
+        drawn = {l.split(",")[0].strip() for l in lines if re.match(r"\s*\d{2}/\d", l)}
+        m0 = re.match(r"\s*\d{2}/\d{2,3},\s*(\d{4}-\d{2}-\d{2})", lines[0])
+        last_date = m0.group(1) if m0 else ""
+        if prev.get("issue") == nxt["issue"] or (
+                prev.get("issue") not in drawn and str(prev.get("date", "")) > last_date):
+            print("keeping manual next-draw info:", prev)
+            return prev
     m = re.match(r"\s*(\d{2})/(\d{2,3})", lines[0])
     try:
         got = fetch_next_hkjc((int(m.group(1)), int(m.group(2))))
